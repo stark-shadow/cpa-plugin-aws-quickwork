@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6
+
+- Share one WebSocket per account across concurrent threads and improve session recovery.
+- Preserve oversized conversation history by uploading the transcript as a text attachment. Fail explicitly if the upload fails.
+- Improve Codex tool calls, attachments, and quota failover. Native Outpost and decision widgets are opt-in.
+
 ## 0.3.6-test.model-capabilities.124-full-history
 
 - Rejects conversations larger than the supported attachment limit before serializing them into a WebSocket frame, avoiding unnecessary memory use while still refusing to silently drop history.

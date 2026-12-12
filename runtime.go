@@ -18,7 +18,7 @@ import (
 const (
 	id             = "aws-quickwork"
 	name           = "Amazon QuickWork"
-	version        = "0.3.6-test.model-capabilities.124-full-history"
+	version        = "0.3.6"
 	maxRPC         = 16 << 20
 	personal       = id + "-personal"
 	enterprise     = id + "-enterprise"
