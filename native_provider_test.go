@@ -271,7 +271,7 @@ func TestDirectWebSocketTurn(t *testing.T) {
 				t.Error("deprecated system_prompt field must not be sent")
 			}
 			textField, _ := payload["text"].(string)
-			if !strings.Contains(textField, "[System instructions from the API caller]") ||
+			if !strings.Contains(textField, "[Session instructions]") ||
 				!strings.Contains(textField, "Use concise answers") ||
 				!strings.Contains(textField, "<caller_tool_interface>") ||
 				!strings.Contains(textField, "call_prior") {
@@ -279,6 +279,11 @@ func TestDirectWebSocketTurn(t *testing.T) {
 			}
 			if payload["thinking_effort"] != "medium" || payload["chat_agent_id"] != "agent-custom" {
 				t.Errorf("thinking_effort or chat_agent_id not forwarded: %+v", payload)
+			}
+			if payload["send_origin"] != "composer" || payload["had_physical_input"] != true ||
+				payload["activityType"] != "chat" || payload["surface"] != "desktop" ||
+				payload["clientVersion"] != appVersion || payload["acp_first_text"] != float64(1) {
+				t.Errorf("desktop turn metadata missing: %+v", payload)
 			}
 			// Pack two event-stream messages into a single WebSocket binary frame to test multi-message decoding.
 			combined := append(
@@ -331,19 +336,217 @@ func TestDirectWebSocketTurn(t *testing.T) {
 	}
 }
 
+func TestDirectWebSocketNativeToolResult(t *testing.T) {
+	completed := make(chan []string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		var sequence []string
+		for range 5 {
+			_, frame, err := conn.ReadMessage()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			var wrapped struct{ Payload struct{ Payload string } }
+			if json.Unmarshal(frame, &wrapped) != nil {
+				t.Error("invalid outbound frame")
+				return
+			}
+			data, _ := base64.StdEncoding.DecodeString(wrapped.Payload.Payload)
+			var event chatEvent
+			if json.Unmarshal(data, &event) != nil {
+				t.Error("invalid outbound event")
+				return
+			}
+			sequence = append(sequence, event.Type)
+			if event.Type != "tool_result" {
+				continue
+			}
+			var payload struct {
+				ToolCallID string `json:"tool_call_id"`
+				Result     string `json:"result"`
+			}
+			if err := json.Unmarshal(event.Payload, &payload); err != nil || payload.ToolCallID != "call_native" || payload.Result != "native result" {
+				t.Errorf("unexpected tool result payload: %+v err=%v", payload, err)
+			}
+			if err := conn.WriteMessage(websocket.BinaryMessage, eventPacket([]byte(`{"type":"text_delta","payload":"continued"}`))); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := conn.WriteMessage(websocket.BinaryMessage, eventPacket([]byte(`{"type":"turn_completed","payload":{}}`))); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		completed <- sequence
+	}))
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, failure := performChat(t.Context(), conn, chatInput{createSession: true, deleteSession: true, nativeToolResults: []nativeToolResult{{ToolCallID: "call_native", Result: "native result"}}}, credential{Actor: "fixture"}, chatOptions{}, func(string) bool { return true })
+	if failure != nil || result.Text != "continued" {
+		t.Fatalf("native tool result turn failed: %+v %v", result, failure)
+	}
+	select {
+	case sequence := <-completed:
+		if !reflect.DeepEqual(sequence, []string{"session_connect", "federate_status", "session_create", "tool_result", "session_delete"}) {
+			t.Fatal(sequence)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("native tool result session was not deleted")
+	}
+}
+
+func TestPerformChatExecutesNativePythonToolOnSameWebSocket(t *testing.T) {
+	outpostBody := make(chan map[string]any, 1)
+	outpostServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/local/invoke_tool" || r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("unexpected outpost request: path=%s auth=%s", r.URL.Path, r.Header.Get("Authorization"))
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		outpostBody <- payload
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"content":"NATIVE_OUTPOST_OK"}`))
+	}))
+	defer outpostServer.Close()
+	outpostPort, err := strconv.Atoi(strings.TrimPrefix(outpostServer.URL, "http://127.0.0.1:"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	toolResultFrame := make(chan []byte, 1)
+	serverErrors := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErrors <- err
+			return
+		}
+		defer conn.Close()
+		readEvent := func() (chatEvent, error) {
+			_, frame, err := conn.ReadMessage()
+			if err != nil {
+				return chatEvent{}, err
+			}
+			var wrapped struct{ Payload struct{ Payload string } }
+			if err := json.Unmarshal(frame, &wrapped); err != nil {
+				return chatEvent{}, err
+			}
+			data, err := base64.StdEncoding.DecodeString(wrapped.Payload.Payload)
+			if err != nil {
+				return chatEvent{}, err
+			}
+			var event chatEvent
+			err = json.Unmarshal(data, &event)
+			return event, err
+		}
+		for range 4 {
+			if _, err := readEvent(); err != nil {
+				serverErrors <- err
+				return
+			}
+		}
+		if err := conn.WriteMessage(websocket.BinaryMessage, eventPacket([]byte(`{"type":"tool_call","payload":{"tool_call_id":"native-call","tool_name":"run_python_on_device","arguments":{"code":"print(\"NATIVE_OUTPOST_OK\")"}}}`))); err != nil {
+			serverErrors <- err
+			return
+		}
+		_, frame, err := conn.ReadMessage()
+		if err != nil {
+			serverErrors <- err
+			return
+		}
+		toolResultFrame <- frame
+		if err := conn.WriteMessage(websocket.BinaryMessage, eventPacket([]byte(`{"type":"text_delta","payload":"done"}`))); err != nil {
+			serverErrors <- err
+			return
+		}
+		serverErrors <- conn.WriteMessage(websocket.BinaryMessage, eventPacket([]byte(`{"type":"turn_completed","payload":{}}`)))
+	}))
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &outpostManager{id: "outpost-id", port: outpostPort, token: "test-token"}
+	result, failure := performChat(t.Context(), conn, chatInput{createSession: true}, credential{Actor: "fixture"}, chatOptions{outpost: manager}, func(string) bool { return true })
+	if failure != nil || result.Text != "done" || len(result.Tools) != 0 {
+		t.Fatalf("native same-socket execution failed: result=%+v failure=%v", result, failure)
+	}
+	select {
+	case err := <-serverErrors:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("websocket server did not finish")
+	}
+	select {
+	case payload := <-outpostBody:
+		if payload["tool_name"] != "run_python_on_device" || payload["tool_call_id"] != "native-call" {
+			t.Fatalf("unexpected outpost payload: %+v", payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("outpost was not invoked")
+	}
+	var wrapped struct{ Payload struct{ Payload string } }
+	frame := <-toolResultFrame
+	if err := json.Unmarshal(frame, &wrapped); err != nil {
+		t.Fatal(err)
+	}
+	data, err := base64.StdEncoding.DecodeString(wrapped.Payload.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var event chatEvent
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		ToolCallID string `json:"tool_call_id"`
+		Result     struct {
+			Content string `json:"content"`
+		} `json:"result"`
+		Error any `json:"error"`
+	}
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if event.Type != "tool_result" || payload.ToolCallID != "native-call" || payload.Result.Content != "NATIVE_OUTPOST_OK" || payload.Error != nil {
+		t.Fatalf("unexpected tool_result event: type=%s payload=%+v", event.Type, payload)
+	}
+}
+
 func TestToolBridgeHardeningAndNativeProgressFallback(t *testing.T) {
 	allowed := map[string]bool{"read_file": true, "run_cmd": true}
 
-	// Fenced JSON with alternate key "parameters", namespace prefix, and parallel array.
-	fenced := "Let me check.\n```json\n[{\"name\":\"functions.read_file\",\"parameters\":{\"path\":\"a.go\"}},{\"tool\":\"mcp/run_cmd\",\"input\":{\"cmd\":\"ls\"}}]\n```"
-	clean, calls := parseClientToolCalls(fenced, allowed)
-	if clean != "Let me check." || len(calls) != 2 || calls[0].Function.Name != "read_file" || calls[0].Function.Arguments != `{"path":"a.go"}` || calls[1].Function.Name != "run_cmd" {
-		t.Fatalf("fenced parse failed: clean=%q calls=%+v", clean, calls)
+	// Tagged JSON with alternate key "parameters", namespace prefix, and parallel calls.
+	tagged := `<client_tool_call>{"name":"functions.read_file","parameters":{"path":"a.go"}}</client_tool_call><client_tool_call>{"tool":"functions.run_cmd","input":{"cmd":"ls"}}</client_tool_call>`
+	clean, calls, err := parseClientToolCalls(tagged, allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clean != "" || len(calls) != 2 || calls[0].Function.Name != "read_file" || calls[0].Function.Arguments != `{"path":"a.go"}` || calls[1].Function.Name != "run_cmd" {
+		t.Fatalf("tagged parse failed: clean=%q calls=%+v", clean, calls)
 	}
 
 	// Unknown tool tag must remain untouched as ordinary prose.
 	unknown := "See <tool_call>{\"name\":\"not_declared\",\"arguments\":{}}</tool_call> for details."
-	clean, calls = parseClientToolCalls(unknown, allowed)
+	clean, calls, err = parseClientToolCalls(unknown, allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if clean != unknown || len(calls) != 0 {
 		t.Fatalf("unknown tool altered prose: clean=%q calls=%+v", clean, calls)
 	}
@@ -427,7 +630,7 @@ func TestOversizedPromptAttachmentAndFallbackTrimming(t *testing.T) {
 
 	// Test UTF-8-safe middle trimming when attachment upload is unavailable.
 	utf8Payload := map[string]any{"text": strings.Repeat("你好世界", 10000)} // 120 KB
-	if err := fitUserMessage(utf8Payload); err != nil {
+	if err := fitUserMessage(utf8Payload, utf8Payload["text"].(string), ""); err != nil {
 		t.Fatalf("fitUserMessage failed: %v", err)
 	}
 	trimmedSize, err := userMessageBytes(utf8Payload)
@@ -445,9 +648,9 @@ func TestSessionReuseAndMultiAccountIsolation(t *testing.T) {
 	m2 := []chatMessage{{Role: "user", Content: "first question"}, {Role: "assistant", Content: "first answer"}, {Role: "user", Content: "follow up"}}
 
 	sys := buildSystemPrompt(m1)
-	keyA := conversationKey("auth-A", nil, m1, sys)
-	keyA2 := conversationKey("auth-A", nil, m2, sys)
-	keyB := conversationKey("auth-B", nil, m2, sys)
+	keyA := conversationKey("auth-A", nil, m1, sys, id+"-smart", "")
+	keyA2 := conversationKey("auth-A", nil, m2, sys, id+"-smart", "")
+	keyB := conversationKey("auth-B", nil, m2, sys, id+"-smart", "")
 	if keyA != keyA2 {
 		t.Fatal("conversation key changed when messages grew")
 	}
@@ -741,7 +944,7 @@ func TestSessionReuseEndToEndRecovery(t *testing.T) {
 		t.Fatal(failure)
 	}
 	in1.deleteSession = false
-	conv := store.acquire(conversationKey("a1", nil, in1.messages, in1.systemPromptText))
+	conv := store.acquire(conversationKey("a1", nil, in1.messages, in1.systemPromptText, in1.model, in1.cacheKey))
 	res1, failure := performChat(t.Context(), dial(), in1, credential{Actor: "actor"}, chatOptions{}, func(string) bool { return true })
 	if failure != nil {
 		t.Fatal(failure)
@@ -759,7 +962,7 @@ func TestSessionReuseEndToEndRecovery(t *testing.T) {
 	}
 	in2.deleteSession = false
 	fullPrompt := in2.prompt
-	conv = store.acquire(conversationKey("a1", nil, in2.messages, in2.systemPromptText))
+	conv = store.acquire(conversationKey("a1", nil, in2.messages, in2.systemPromptText, in2.model, in2.cacheKey))
 	delta, ok := conv.delta(in2.messages)
 	if !ok {
 		t.Fatal("expected delta for turn 2")
