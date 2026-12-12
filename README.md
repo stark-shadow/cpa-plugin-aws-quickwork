@@ -1,6 +1,6 @@
 # Amazon QuickWork native CPA plugin
 
-QuickWork OAuth and direct OpenAI-compatible chat execution in CLIProxyAPI (synced with upstream `aws-quickwork-2api` v0.5.0 protocol behavior). No `quickproxy`, HTTP bridge, desktop client, or separate credential database is required. Use only with accounts and endpoints you are authorized to access. This is not an AWS product.
+QuickWork OAuth and direct OpenAI-compatible chat execution in CLIProxyAPI (synced with upstream `aws-quickwork-2api` v0.5.0 protocol behavior). No `quickproxy`, HTTP bridge, or separate credential database is required. A desktop Profile is required only when the optional native Outpost device tools are enabled. Use only with accounts and endpoints you are authorized to access. This is not an AWS product.
 
 ## Install and sign in
 
@@ -13,7 +13,7 @@ plugins:
   configs:
     aws-quickwork:
       enabled: true
-      request_timeout: 5m
+      request_timeout: ""
       session_reuse: true
       session_ttl: 30m
       keep_sessions: false
@@ -22,6 +22,7 @@ plugins:
       timezone: UTC
       locale: en-US
       proxy_url: ""              # optional http://, https://, socks5://, socks5h://, or direct
+      decision_widgets: false    # use the native request_user_input tool for selectable options
 ```
 
 Open **QuickWork Personal** or **QuickWork Enterprise** from CPA OAuth and keep the panel polling while completing the browser flow. Start requests can set `region` (default `us-east-1`). Both cards create native `aws-quickwork` credentials. Keep CPA's auth directory private; CPA persists the OAuth credential there. Upgrading from 0.1.0 requires removing the old DLL/library, `bridge_origins`, and old bridge credentials, then signing in again. There is no bridge fallback.
@@ -33,11 +34,43 @@ For a remote CPA host, start the same native OAuth flow using the management key
 ## Chat, tools, attachments, and quota
 
 - **Models:** Call `/v1/models` and `/v1/chat/completions` with `aws-quickwork-smart`, `aws-quickwork-fast`, `aws-quickwork-balanced`, or `aws-quickwork-auto`.
-- **Prompt relay & tool bridge:** Caller `system`/`developer` messages and `<caller_tool_interface>` definitions are relayed at the head of the user turn (QuickWork ignores `user_message.payload.system_prompt` and treats `custom_prompt` as low-trust preferences). Supports JSON and SSE, client-side `tools`/`functions`/`tool_choice`/`parallel_tool_calls`, alternate tool markers/fenced/bare JSON shapes, namespace prefix resolution, native `tool_progress` fallback, and `stream_options.include_usage`. Tool-enabled streams are buffered until turn completion so markers never leak into prose; whitespace-only or zero-width-only replies fail cleanly instead of returning an empty stop.
-- **64 KB frame limit & attachments:** Oversized user prompts (≥ 8 KB pushing `user_message` over 63 KB) first attempt out-of-band attachment upload with DLP scan polling (`ALLOW` only) and `files/upload/<thread>` delivery while keeping caller instructions in the message text. Unavailable or blocked uploads fall back to UTF-8-safe middle trimming.
-- **Session reuse:** When `session_reuse` is enabled (default), each `(authID, conversation)` reuses its upstream thread and sends only incremental message deltas (`X-Conversation-Id` / `X-Thread-Id` headers are honored for conversation isolation). Expired upstream threads automatically reset and retry with the full transcript before any output is emitted.
-- **Official quota sync:** The quota provider queries QuickWork's official `profile/usage` endpoint (`qbs-event`) and normalizes monthly and monthly-overage minute allowances and subscription tier into CPA's quota UI. Uncapped overage limits are never fabricated as zero; if a credential or plan does not expose official usage, the quota panel explains this clearly instead of displaying zero. Quota reset and Responses API remain unsupported.
+- **Image input:** OpenAI `image_url` parts accept inline Base64 data URLs. Images are uploaded as real QuickWork attachments with their MIME type instead of being replaced by text placeholders. Remote URLs are rejected to avoid SSRF.
+- **File input:** Chat Completions `file` parts and CPA-translated Responses `input_file` accept inline Base64 `file_data` with `filename`. Files are uploaded as real QuickWork attachments. Remote URLs and OpenAI `file_id` are not supported.
+- **Caller tools:** The runtime interprets structured tool markers and native calls against the declared tools and `tool_choice`. Explicit caller names are preserved. Generic browser navigation uses a matching Playwright tool, or CUA when that is the available interface. No browser action is pre-approved based on text. Browser availability and signed-in profiles are local to each client.
+- **Decision widgets:** Set `decision_widgets: true` to let the model call Codex's native `request_user_input` tool when the caller provides it. No XML or Markdown option fallback is emitted. Disabled by default.
+- **Transport:** Oversized requests over the 63 KiB wire budget upload the complete formatted conversation history as a scanned text attachment, while the inline request keeps a bounded beginning/end excerpt, the current task, and compact tool protocol when tools are present. If the complete history cannot be uploaded, the request fails instead of silently discarding context. A model context window is not the same as the bytes carried in a single request. Higher reasoning aliases (`xhigh`, `max`, `ultra`) forward as `high`.
+- **Session reuse:** When `session_reuse` is enabled (default), each `(authID, model, conversation)` reuses its upstream thread and sends only incremental message deltas. `session_id`, `conversation_id`, `X-Session-Id`, `X-Conversation-Id`, `X-Thread-Id`, and `prompt_cache_key` are honored for isolation; requests without an explicit key disable reuse rather than risk cross-session collisions. Completed assistant messages are recorded so the next turn does not resend them; expired upstream threads automatically reset and retry with the full transcript before any output is emitted.
+- **Official quota sync:** The quota provider queries QuickWork's official `profile/usage` endpoint (`qbs-event`) and normalizes monthly and monthly-overage minute allowances and subscription tier into CPA's quota UI. Uncapped overage limits are never fabricated as zero; if a credential or plan does not expose official usage, the quota panel explains this clearly instead of displaying zero. Quota reset remains unsupported. Responses requests work when CPA translates them to Chat Completions before dispatch.
 - **TLS handshake compatibility:** If Go hits a TLS handshake timeout against QuickWork endpoints on affected hosts (upstream Issue #10), run CPA with process-scoped `GODEBUG=tlsmlkem=0` while keeping default TLS verification enabled.
+
+## Optional multi-account native device tools
+
+Native device tools use the local `quickwork-agent` (Outpost). Each AWS account needs its own logged-in Amazon Quick desktop Profile; CPA OAuth credentials cannot be injected into an Outpost Profile directly.
+
+1. Open Amazon Quick, choose **Add another account** from the Profile/account menu, and sign in. Repeat for every account that needs native device execution.
+2. Read `C:\Users\<user>\.quickwork\profiles.json` and record each Profile's `data_path` and 12-digit AWS account ID.
+3. Configure one entry per account with a unique port and Profile root:
+
+```yaml
+plugins:
+  configs:
+    aws-quickwork:
+      enabled: true
+      outpost_auto: true
+      outpost_binary: C:\Users\<user>\AppData\Local\quickwork\agent\quickwork-agent.exe
+      channel: beta
+      outposts:
+        - account_id: 064718746122
+          root: C:\Users\<user>\.quickwork\profiles\social-xxxxxxxxxxxx
+          port: 8781
+          name: Codex Outpost
+        - account_id: 126082478399
+          root: C:\Users\<user>\.quickwork\profiles\social-xxxxxxxxxxxx
+          port: 8782
+          name: Codex Outpost 2
+```
+
+Outpost is optional. A missing mapping does not reject a credential. Caller-tool requests use the caller interface, not a separate device agent. For native device requests the configured profile must be signed in and the target folder shared in Amazon Quick. An explicit `outpost_auto: false` overrides saved profiles. An empty `request_timeout` uses 30 minutes for smart/auto or 10 minutes for fast/balanced; set 1s–30m to override. A dropped connection can resume the same turn; only an explicitly expired session can be restarted before user-visible output.
 
 ## Build and validation
 

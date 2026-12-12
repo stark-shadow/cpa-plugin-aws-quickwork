@@ -25,13 +25,26 @@ import (
 )
 
 const (
-	appVersion     = "1.2.4660"
+	appVersion     = "1.2.4760"
 	personalTenant = "https://cell001.dp.appintegrations.us-east-1.prod.plato.ai.aws.dev"
 	personalScope  = "quicksight:read_write"
 	loginLifetime  = 10 * time.Minute
 )
 
 var regionPattern = regexp.MustCompile(`^[a-z]{2}(?:-[a-z]+){1,3}-[0-9]+$`)
+
+var awsAccountIDPattern = regexp.MustCompile(`^[0-9]{12}$`)
+
+func credentialAWSAccountID(saved credential) string {
+	if accountID := strings.TrimSpace(saved.AWSAccountID); accountID != "" {
+		return accountID
+	}
+	parts := strings.Split(strings.TrimSpace(saved.Actor), ":")
+	if len(parts) >= 5 && parts[0] == "arn" && parts[1] == "aws" && parts[2] == "quicksight" {
+		return parts[4]
+	}
+	return ""
+}
 
 type credential struct {
 	Type         string    `json:"type"`
