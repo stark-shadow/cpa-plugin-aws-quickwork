@@ -642,6 +642,187 @@ func TestOversizedPromptAttachmentAndFallbackTrimming(t *testing.T) {
 	}
 }
 
+func TestOversizedToolHistoryUsesAttachmentBeforeCompaction(t *testing.T) {
+	for _, testCase := range []struct {
+		name          string
+		uploadOK      bool
+		compactPrompt bool
+		noTools       bool
+	}{
+		{name: "full_history_attachment", uploadOK: true},
+		{name: "upload_failure_returns_error", uploadOK: false},
+		{name: "new_thread_compact_prompt", uploadOK: true, compactPrompt: true},
+		{name: "new_thread_upload_failure_returns_error", uploadOK: false, compactPrompt: true},
+		{name: "no_tools_full_history_attachment", uploadOK: true, noTools: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			originalInterval := attachmentPollInterval
+			attachmentPollInterval = time.Millisecond
+			t.Cleanup(func() { attachmentPollInterval = originalInterval })
+
+			var uploadedHistory []byte
+			transport := oauthTransport{callbackID: "cb-history", send: func(_ string, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+				endpoint, _ := url.Parse(req.URL)
+				switch endpoint.Path {
+				case "/integration/quick-work/upload-attachment":
+					uploadedHistory = append([]byte(nil), req.Body...)
+					if !testCase.uploadOK {
+						return pluginapi.HTTPResponse{StatusCode: http.StatusInternalServerError}, nil
+					}
+					return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: raw(map[string]any{
+						"attachmentId": "att-history",
+						"path":         "/workspace/history.txt",
+					})}, nil
+				case "/integration/quick-work/attachment-dlp-status":
+					return pluginapi.HTTPResponse{StatusCode: http.StatusOK, Body: raw(map[string]any{
+						"dlpJobStatus": "COMPLETED",
+						"policyAction": "ALLOW",
+					})}, nil
+				default:
+					t.Fatalf("unexpected attachment path: %s", endpoint.Path)
+					return pluginapi.HTTPResponse{StatusCode: http.StatusNotFound}, nil
+				}
+			}}
+
+			userPayload := make(chan map[string]any, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				for {
+					_, frame, err := conn.ReadMessage()
+					if err != nil {
+						return
+					}
+					var wrapped struct {
+						Payload struct {
+							Payload string `json:"payload"`
+						} `json:"payload"`
+					}
+					if err := json.Unmarshal(frame, &wrapped); err != nil {
+						t.Error(err)
+						return
+					}
+					data, err := base64.StdEncoding.DecodeString(wrapped.Payload.Payload)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					var event chatEvent
+					if err := json.Unmarshal(data, &event); err != nil {
+						t.Error(err)
+						return
+					}
+					if event.Type != "user_message" {
+						continue
+					}
+					var payload map[string]any
+					if err := json.Unmarshal(event.Payload, &payload); err != nil {
+						t.Error(err)
+						return
+					}
+					userPayload <- payload
+					if err := conn.WriteMessage(websocket.BinaryMessage, eventPacket([]byte(`{"type":"text_delta","payload":"HISTORY_OK"}`))); err != nil {
+						t.Error(err)
+						return
+					}
+					if err := conn.WriteMessage(websocket.BinaryMessage, eventPacket([]byte(`{"type":"turn_completed","payload":{}}`))); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}))
+			defer server.Close()
+
+			conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			messages := []chatMessage{
+				{Role: "system", Content: "Use the declared tools when needed."},
+				{Role: "user", Content: "EARLY_HISTORY_SECRET_7F3A"},
+				{Role: "assistant", Content: "I recorded the early secret."},
+				{Role: "user", Content: strings.Repeat("filler ", 12000)},
+				{Role: "assistant", Content: "I read the filler."},
+				{Role: "user", Content: "What was the early secret?"},
+			}
+			requestPayload := map[string]any{"messages": messages}
+			if !testCase.noTools {
+				requestPayload["tools"] = []any{map[string]any{
+					"type": "function",
+					"function": map[string]any{
+						"name":        "read_file",
+						"description": "Read a file",
+						"parameters":  map[string]any{"type": "object", "properties": map[string]any{}},
+					},
+				}}
+			}
+			input, failure := prepareChat(pluginapi.ExecutorRequest{
+				Model:        id + "-smart",
+				Format:       "openai",
+				SourceFormat: "openai",
+				Payload:      raw(requestPayload),
+			})
+			if failure != nil {
+				t.Fatal(failure)
+			}
+			if testCase.compactPrompt {
+				input.prompt = "Original task: remember the early token\n\nCurrent request: What was the early secret?"
+				input.createSession = true
+			}
+			_, failure = performChat(t.Context(), conn, input, credential{Tenant: personalTenant, Access: "jwt-token"}, chatOptions{
+				timezone:  "UTC",
+				locale:    "en-US",
+				transport: transport,
+			}, func(string) bool { return true })
+			if len(uploadedHistory) == 0 {
+				t.Fatal("oversized history was not uploaded")
+			}
+			if !strings.Contains(string(uploadedHistory), "EARLY_HISTORY_SECRET_7F3A") || !strings.Contains(string(uploadedHistory), "filler") || !strings.Contains(string(uploadedHistory), "What was the early secret?") {
+				t.Fatal("uploaded history does not contain the complete conversation")
+			}
+			if !testCase.uploadOK {
+				if failure == nil || !strings.Contains(failure.Message, "complete conversation history") {
+					t.Fatalf("upload failure must fail instead of compacting history, got %+v", failure)
+				}
+				select {
+				case <-userPayload:
+					t.Fatal("a partial user message was sent after history upload failed")
+				default:
+				}
+				return
+			}
+			if failure != nil {
+				t.Fatal(failure)
+			}
+
+			payload := <-userPayload
+			text, _ := payload["text"].(string)
+			attachmentPrefix := "history-"
+			if testCase.noTools {
+				attachmentPrefix = "prompt-"
+			}
+			if !strings.Contains(text, "complete conversation history") || !strings.Contains(text, "Inline history excerpt") || !strings.Contains(text, attachmentPrefix) || !strings.Contains(text, "What was the early secret?") {
+				t.Fatalf("inline prompt does not point to the full history and current request: %q", text)
+			}
+			if !strings.Contains(text, "EARLY_HISTORY_SECRET_7F3A") || len(text) > 40*1024 {
+				t.Fatal("inline history excerpt lost the beginning or exceeded its bounded budget")
+			}
+			attachments, _ := payload["attachments"].([]any)
+			if len(attachments) != 1 {
+				t.Fatalf("expected one history attachment, got %+v", attachments)
+			}
+			metadata, _ := attachments[0].(map[string]any)
+			if metadata["mimeType"] != attachmentMimeType || metadata["attachmentId"] != "att-history" {
+				t.Fatalf("unexpected history attachment metadata: %+v", metadata)
+			}
+		})
+	}
+}
+
 func TestSessionReuseAndMultiAccountIsolation(t *testing.T) {
 	store := newConversationStore(30*time.Minute, 16)
 	m1 := []chatMessage{{Role: "user", Content: "first question"}}

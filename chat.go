@@ -940,6 +940,29 @@ func compactPromptForTools(input chatInput, maxBytes int) string {
 	return prompt.String()
 }
 
+func fullConversationPrompt(input chatInput) string {
+	if prompt, err := formatPrompt(input.messages); err == nil && hasVisibleText(prompt) {
+		return prompt
+	}
+	return input.prompt
+}
+
+func attachedHistoryPrompt(input chatInput, name, history string) string {
+	var prompt strings.Builder
+	if _, task := currentUserTask(input.messages); task != "" {
+		prompt.WriteString("Current user request:\n")
+		prompt.WriteString(boundedText(task, 8*1024))
+		prompt.WriteString("\n\n")
+	}
+	if excerpt := boundedText(history, 20*1024); excerpt != "" {
+		prompt.WriteString("Inline history excerpt (the attachment remains the complete record):\n")
+		prompt.WriteString(excerpt)
+		prompt.WriteString("\n\n")
+	}
+	prompt.WriteString(attachmentHistoryText(name))
+	return prompt.String()
+}
+
 func buildCompactInstructionPrompt(input chatInput) string {
 	parts := []string{upstreamPromptOverride}
 	if instruction := decisionWidgetInstructionFor(input); input.decisionWidgets && instruction != "" {
@@ -2558,19 +2581,60 @@ func performChat(ctx context.Context, conn *websocket.Conn, input chatInput, sav
 				addTurnAttachment(turn, att)
 			}
 		}
+		fullHistory := ""
+		if input.createSession {
+			fullHistory = fullConversationPrompt(input)
+			if len(fullHistory) > maxFileBytes {
+				return chatResult{}, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "complete conversation history exceeds the supported attachment size", http.StatusRequestEntityTooLarge)
+			}
+		}
+		fullHistoryOversized := false
+		if fullHistory != "" {
+			currentText := turn["text"]
+			turn["text"] = relayPrompt(instructions, fullHistory)
+			if n, err := userMessageBytes(turn); err == nil {
+				fullHistoryOversized = n > maxUserMessageBytes
+			}
+			turn["text"] = currentText
+		}
 		turn["text"] = relayPrompt(instructions, turnTranscript)
-		if n, err := userMessageBytes(turn); err == nil && n > maxUserMessageBytes && len(input.prompt) > 0 {
+		promptOversized := false
+		if n, err := userMessageBytes(turn); err == nil {
+			promptOversized = n > maxUserMessageBytes
+		}
+		if (fullHistoryOversized || promptOversized) && len(input.prompt) > 0 {
 			if callerTools {
 				instructions = buildCompactInstructionPrompt(input)
-				turnTranscript = compactPromptForTools(input, maxCompactTranscriptBytes)
+				if fullHistory == "" {
+					fullHistory = fullConversationPrompt(input)
+				}
+				if fullHistory == "" || len(fullHistory) > maxFileBytes {
+					return chatResult{}, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "complete conversation history exceeds the supported attachment size", http.StatusRequestEntityTooLarge)
+				}
+				att, attErr := uploadPromptAttachment(ctx, saved.Tenant, saved.bearer(), thread, attachmentHistoryName(messageID), []byte(fullHistory), opts.transport, opts.proxyRaw)
+				if attErr != nil || att.Path == "" {
+					return chatResult{}, attachmentUploadFailure("Could not transport complete conversation history", attErr)
+				}
+				turnTranscript = attachedHistoryPrompt(input, att.Name, fullHistory)
+				addTurnAttachment(turn, att)
 				turn["text"] = relayPrompt(instructions, turnTranscript)
 			} else {
-				att, attErr := uploadPromptAttachment(ctx, saved.Tenant, saved.bearer(), thread, attachmentPromptName(messageID), []byte(input.prompt), opts.transport, opts.proxyRaw)
-				if attErr == nil && att.Path != "" {
-					turnTranscript = attachmentShortText(att.Name)
-					turn["text"] = relayPrompt(instructions, turnTranscript)
-					addTurnAttachment(turn, att)
+				if fullHistory == "" {
+					fullHistory = fullConversationPrompt(input)
 				}
+				if fullHistory == "" {
+					fullHistory = input.prompt
+				}
+				if fullHistory == "" || len(fullHistory) > maxFileBytes {
+					return chatResult{}, pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "complete conversation history exceeds the supported attachment size", http.StatusRequestEntityTooLarge)
+				}
+				att, attErr := uploadPromptAttachment(ctx, saved.Tenant, saved.bearer(), thread, attachmentPromptName(messageID), []byte(fullHistory), opts.transport, opts.proxyRaw)
+				if attErr != nil || att.Path == "" {
+					return chatResult{}, attachmentUploadFailure("Could not transport complete conversation history", attErr)
+				}
+				turnTranscript = attachedHistoryPrompt(input, att.Name, fullHistory)
+				turn["text"] = relayPrompt(instructions, turnTranscript)
+				addTurnAttachment(turn, att)
 			}
 		}
 	}

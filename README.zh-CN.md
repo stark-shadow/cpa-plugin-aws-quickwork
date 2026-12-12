@@ -12,7 +12,7 @@
 - **决策选项**：设置 `decision_widgets: true` 后，调用方提供原生 `request_user_input` 工具时直接调用它；不再输出 `<decision>` 或其他 XML/Markdown 选项标记。默认关闭。
 - **图片输入**：OpenAI `image_url` 仅支持内联 Base64 data URL；图片按真实 MIME 类型上传为 QuickWork 附件，不再替换为文本占位符。远程 URL 默认拒绝以避免 SSRF。
 - **文件输入**：Chat Completions `file` 与经 CPA 转换的 Responses `input_file` 支持内联 Base64 `file_data + filename`，文件按真实 MIME 类型上传为 QuickWork 附件；不支持远程 URL 或 OpenAI `file_id`。
-- **长会话传输**：启用调用方工具时，超过 63 KiB 的消息会压缩工具说明和历史，优先保留当前任务与最近工具结果；没有调用方工具时可使用经扫描的附件。模型上下文窗口不代表每一轮都能原样发送相同长度的文本。`xhigh`、`max`、`ultra` 是兼容输入，实际上游转为 `high`。
+- **长会话传输**：超过 63 KiB 的消息会把完整格式化的对话历史上传为经扫描的文本附件，内联保留有界的开头/结尾摘录和当前任务；有调用方工具时同时保留紧凑工具协议。若完整历史无法上传，请求会明确失败，不会静默丢弃上下文。模型上下文窗口不代表每一轮都能原样发送相同长度的文本。`xhigh`、`max`、`ultra` 是兼容输入，实际上游转为 `high`。
 - **会话复用**：默认开启 `session_reuse`，按账号、模型和会话键（支持 `session_id`、`conversation_id`、`X-Session-Id`、`X-Conversation-Id`、`X-Thread-Id` 与 `prompt_cache_key`）复用上游线程并增量发送新增消息；没有显式会话键的请求会禁用复用，避免跨会话串线。已完成的助手消息会记录，避免下轮重复发送。上游线程过期时在输出前自动重建并回退全量上下文。
 - **官方额度查询**：通过上游 `qbs-event`（`profile/usage`）读取月度与超额分钟数配额及订阅等级，不伪造未上报的上限；当凭据或套餐不支持该接口时明确提示而非显示为零。
 - **出站代理路由**：统一通过凭据级 `proxy_url` 或插件配置 `proxy_url`（支持 `http://`、`https://`、`socks5://`、`socks5h://`、`direct`）路由 WebSocket、附件上传、额度同步与 Token 刷新。若在特定环境中遇到 TLS 握手超时（上游 Issue #10），可为 CPA 进程临时设置 `GODEBUG=tlsmlkem=0`。

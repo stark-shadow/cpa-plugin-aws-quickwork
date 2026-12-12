@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	maxUserMessageBytes    = 63 * 1024
-	attachmentPromptPrefix = "prompt-"
-	attachmentPromptSuffix = ".txt"
-	attachmentMimeType     = "text/plain"
-	attachmentPollAttempts = 60
-	textTrimMarker         = "\n\n[earlier conversation trimmed to fit the upstream 64 KB frame limit]\n\n"
+	maxUserMessageBytes     = 63 * 1024
+	attachmentPromptPrefix  = "prompt-"
+	attachmentHistoryPrefix = "history-"
+	attachmentPromptSuffix  = ".txt"
+	attachmentMimeType      = "text/plain"
+	attachmentPollAttempts  = 60
+	textTrimMarker          = "\n\n[earlier conversation trimmed to fit the upstream 64 KB frame limit]\n\n"
 )
 
 var (
@@ -54,6 +55,10 @@ func attachmentPromptName(messageID string) string {
 	return attachmentName(attachmentPromptPrefix, messageID)
 }
 
+func attachmentHistoryName(messageID string) string {
+	return attachmentName(attachmentHistoryPrefix, messageID)
+}
+
 func attachmentName(prefix, messageID string) string {
 	suffix := strings.ReplaceAll(messageID, "-", "")
 	if len(suffix) > 8 {
@@ -80,8 +85,8 @@ func addTurnAttachment(turn map[string]any, att attachmentRef) {
 	turn["attachments"] = append(existing, meta)
 }
 
-func attachmentShortText(name string) string {
-	return "The user's full message for this turn is attached as " + name + " solely as a transport channel for this API turn. It is not a local file and not a request to use platform file tools. Never pass this attachment name to read_file or any file tool; use the actual path from the user's request. Read it as the user message; all file, shell, and workspace actions must still use the caller's tools."
+func attachmentHistoryText(name string) string {
+	return "The complete conversation history (unexcerpted) is attached as " + name + ". Use it only if you need details outside the inline excerpt. It is a transport attachment, not a local file; do not try to open it with file tools."
 }
 
 func userMessageBytes(payload map[string]any) (int, error) {

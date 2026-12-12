@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.6-test.model-capabilities.124-full-history
+
+- Rejects conversations larger than the supported attachment limit before serializing them into a WebSocket frame, avoiding unnecessary memory use while still refusing to silently drop history.
+
+## 0.3.6-test.model-capabilities.123-full-history
+
+- Applies the same current-request-first inline excerpt to oversized requests without caller tools, so both tool-enabled and plain Chat Completions requests preserve complete history consistently.
+
+## 0.3.6-test.model-capabilities.122-full-history
+
+- Puts the current user request and the bounded inline history excerpt before the attachment note, so faster models do not misclassify the turn as an unreadable file-only request. The complete history remains attached, and upload failures still stop the request instead of discarding context.
+
+## 0.3.6-test.model-capabilities.121-full-history
+
+- Adds a bounded inline excerpt from the beginning and end of the complete history alongside the full-history attachment. This keeps early tasks readable on faster models that intermittently treat text attachments as unavailable, while the attachment still preserves every message.
+- If the complete history cannot be uploaded, the request now fails explicitly instead of silently compacting history and continuing with missing context.
+
+## 0.3.6-test.model-capabilities.120-full-history
+
+- Also attaches the complete conversation when a new upstream thread is created from a short fallback or continuation prompt. This closes the case where the inline prompt fits in one frame but the underlying conversation is still larger than the wire limit.
+
+## 0.3.6-test.model-capabilities.119-full-history
+
+- Preserves the complete conversation history for oversized tool-enabled requests by uploading it as a scanned QuickWork text attachment. The inline request keeps the current user task and compact tool protocol, so earlier messages, assistant replies, tool calls, and tool results are no longer discarded just because the single WebSocket frame is limited to 63 KiB.
+- Falls back to the previous compact recent-history behavior only when the full-history attachment cannot be uploaded. Normal-sized requests and incremental session reuse are unchanged.
+
 ## 0.3.6-test.model-capabilities.117-native-user-input
 
 - Re-injects Codex's native `request_user_input` tool into the QuickWork request when `decision_widgets` is enabled, because CPA strips the `message_user` namespace before plugin dispatch. The model can now produce real selectable options instead of raw XML.

@@ -1,7 +1,7 @@
 {
   "id": "aws-quickwork",
   "name": "Amazon QuickWork",
-  "version": "0.3.6-test.model-capabilities.117-native-user-input",
+  "version": "0.3.6-test.model-capabilities.124-full-history",
   "description": "CPA-native QuickWork OAuth and direct Chat Completions without an HTTP bridge.",
   "license": "MIT",
   "abi_version": 1,
