@@ -18,9 +18,9 @@ import (
 const (
 	maxUserMessageBytes     = 63 * 1024
 	attachmentPromptPrefix  = "prompt-"
+	attachmentHistoryPrefix = "history-"
 	attachmentPromptSuffix  = ".txt"
 	attachmentMimeType      = "text/plain"
-	attachmentMinPromptSize = 8 * 1024
 	attachmentPollAttempts  = 60
 	textTrimMarker          = "\n\n[earlier conversation trimmed to fit the upstream 64 KB frame limit]\n\n"
 )
@@ -31,17 +31,35 @@ var (
 )
 
 type attachmentRef struct {
-	ID   string
-	Path string
-	Name string
-	Size int
+	ID       string
+	Path     string
+	Name     string
+	Size     int
+	MimeType string
 }
+
+type attachmentError struct {
+	status  int
+	blocked bool
+	err     error
+}
+
+func (e *attachmentError) Error() string { return e.err.Error() }
+func (e *attachmentError) Unwrap() error { return e.err }
 
 type pathEntry struct {
 	Path string `json:"path"`
 }
 
 func attachmentPromptName(messageID string) string {
+	return attachmentName(attachmentPromptPrefix, messageID)
+}
+
+func attachmentHistoryName(messageID string) string {
+	return attachmentName(attachmentHistoryPrefix, messageID)
+}
+
+func attachmentName(prefix, messageID string) string {
 	suffix := strings.ReplaceAll(messageID, "-", "")
 	if len(suffix) > 8 {
 		suffix = suffix[:8]
@@ -49,27 +67,42 @@ func attachmentPromptName(messageID string) string {
 	if suffix == "" {
 		suffix = "00000000"
 	}
-	return attachmentPromptPrefix + suffix + attachmentPromptSuffix
+	return prefix + suffix + attachmentPromptSuffix
 }
 
-func attachmentShortText(name string) string {
-	return "The user's full message for this turn is in the attached file " + name + ". Read it and respond to it."
+func addTurnAttachment(turn map[string]any, att attachmentRef) {
+	meta := map[string]any{
+		"type":     "file",
+		"name":     att.Name,
+		"size":     att.Size,
+		"mimeType": att.MimeType,
+		"path":     att.Path,
+	}
+	if att.ID != "" {
+		meta["attachmentId"] = att.ID
+	}
+	existing, _ := turn["attachments"].([]map[string]any)
+	turn["attachments"] = append(existing, meta)
+}
+
+func attachmentHistoryText(name string) string {
+	return "The complete conversation history (unexcerpted) is attached as " + name + ". Use it only if you need details outside the inline excerpt. It is a transport attachment, not a local file; do not try to open it with file tools."
 }
 
 func userMessageBytes(payload map[string]any) (int, error) {
-	body, err := json.Marshal(map[string]any{"type": "user_message", "payload": payload})
+	body, err := encodeEventFrame("user_message", payload)
 	if err != nil {
 		return 0, err
 	}
 	return len(body), nil
 }
 
-func shouldAttachPrompt(promptSize int) bool {
-	return promptSize >= attachmentMinPromptSize
+func uploadPromptAttachment(ctx context.Context, tenantURL, bearer, threadID, name string, data []byte, transport oauthTransport, proxyRaw string) (attachmentRef, error) {
+	return uploadAttachment(ctx, tenantURL, bearer, threadID, name, attachmentMimeType, data, transport, proxyRaw)
 }
 
-func uploadPromptAttachment(ctx context.Context, tenantURL, bearer, threadID, name string, data []byte, transport oauthTransport, proxyRaw string) (attachmentRef, error) {
-	ref := attachmentRef{Name: name, Size: len(data)}
+func uploadAttachment(ctx context.Context, tenantURL, bearer, threadID, name, mimeType string, data []byte, transport oauthTransport, proxyRaw string) (attachmentRef, error) {
+	ref := attachmentRef{Name: name, Size: len(data), MimeType: mimeType}
 	base := strings.TrimRight(strings.TrimSpace(tenantURL), "/")
 	if _, ok := validTenant(base); !ok {
 		return ref, errors.New("invalid tenant URL for attachment upload")
@@ -81,7 +114,7 @@ func uploadPromptAttachment(ctx context.Context, tenantURL, bearer, threadID, na
 	// 1. Upload raw prompt bytes.
 	q := url.Values{}
 	q.Set("name", name)
-	q.Set("contentType", attachmentMimeType)
+	q.Set("contentType", mimeType)
 	q.Set("contentLength", strconv.Itoa(len(data)))
 	uploadHeaders := http.Header{
 		"Authorization": {"Bearer " + bearer},
@@ -98,7 +131,7 @@ func uploadPromptAttachment(ctx context.Context, tenantURL, bearer, threadID, na
 		return ref, fmt.Errorf("attachment upload: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return ref, fmt.Errorf("attachment upload HTTP %d", resp.StatusCode)
+		return ref, &attachmentError{status: resp.StatusCode, err: fmt.Errorf("attachment upload HTTP %d", resp.StatusCode)}
 	}
 	var up struct {
 		AttachmentID string      `json:"attachmentId"`
@@ -158,7 +191,7 @@ func waitAttachmentDLP(ctx context.Context, base, bearer, attachmentID string, t
 			return fmt.Errorf("attachment DLP: %w", err)
 		}
 		if resp.StatusCode >= 400 {
-			return fmt.Errorf("attachment DLP HTTP %d", resp.StatusCode)
+			return &attachmentError{status: resp.StatusCode, err: fmt.Errorf("attachment DLP HTTP %d", resp.StatusCode)}
 		}
 		var out struct {
 			DLPJobStatus string `json:"dlpJobStatus"`
@@ -172,8 +205,10 @@ func waitAttachmentDLP(ctx context.Context, base, bearer, attachmentID string, t
 		switch action {
 		case "ALLOW":
 			return nil
-		case "BLOCK", "DENY", "REJECT", "WARN":
-			return fmt.Errorf("attachment blocked by DLP (%s)", action)
+		case "BLOCK", "DENY", "REJECT":
+			return &attachmentError{blocked: true, err: fmt.Errorf("attachment blocked by DLP (%s)", action)}
+		case "WARN":
+			return nil
 		}
 		switch status {
 		case "SKIPPED", "NOT_APPLICABLE", "DISABLED":
@@ -215,7 +250,7 @@ func deliverAttachment(ctx context.Context, base, bearer, threadID, attachmentID
 		return "", fmt.Errorf("attachment deliver: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("attachment deliver HTTP %d", resp.StatusCode)
+		return "", &attachmentError{status: resp.StatusCode, err: fmt.Errorf("attachment deliver HTTP %d", resp.StatusCode)}
 	}
 	path := extractAttachmentPath(resp.Body)
 	if path == "" {
@@ -296,26 +331,27 @@ func extractFromPathBody(raw []byte) string {
 // fitUserMessage keeps the reassembled user_message JSON under the upstream
 // 64 KB frame limit by trimming the middle of text while preserving its head
 // and tail on valid UTF-8 rune boundaries.
-func fitUserMessage(payload map[string]any) error {
-	wrap := func() ([]byte, error) {
-		return json.Marshal(map[string]any{"type": "user_message", "payload": payload})
+func fitUserMessage(payload map[string]any, transcript, instructions string) error {
+	wrap := func(text string) ([]byte, error) {
+		payload["text"] = relayPrompt(instructions, text)
+		return encodeEventFrame("user_message", payload)
 	}
-	body, err := wrap()
+	body, err := wrap(transcript)
 	if err != nil {
 		return err
 	}
 	if len(body) <= maxUserMessageBytes {
 		return nil
 	}
-	text, _ := payload["text"].(string)
-	if len(text) > 4096 {
-		payload["text"] = shrinkToLimit(text, func(s string) ([]byte, error) {
-			payload["text"] = s
-			return wrap()
-		}, textTrimMarker)
-		if body, err = wrap(); err != nil {
-			return err
-		}
+	if body, err = wrap(""); err != nil {
+		return err
+	}
+	if len(body) > maxUserMessageBytes {
+		return fmt.Errorf("%w: protected caller instructions are %d bytes", errUserMessageTooLarge, len(body))
+	}
+	trimmed := shrinkToLimit(transcript, wrap, textTrimMarker)
+	if body, err = wrap(trimmed); err != nil {
+		return err
 	}
 	if len(body) > maxUserMessageBytes {
 		return fmt.Errorf("%w: %d bytes after trimming", errUserMessageTooLarge, len(body))
@@ -324,39 +360,40 @@ func fitUserMessage(payload map[string]any) error {
 }
 
 func shrinkToLimit(s string, wrap func(string) ([]byte, error), marker string) string {
-	out := s
-	for range 6 {
-		body, err := wrap(out)
-		if err != nil || len(body) <= maxUserMessageBytes {
-			return out
-		}
-		over := len(body) - maxUserMessageBytes
-		next := shrinkMiddle(out, over, marker)
-		if next == out {
-			return out
-		}
-		out = next
-	}
-	return out
-}
-
-func shrinkMiddle(s string, remove int, marker string) string {
-	const minKeep = 4096
-	target := len(s) - remove - len(marker)
-	if target < minKeep {
-		target = minKeep
-	}
-	if target >= len(s) {
+	if body, err := wrap(s); err == nil && len(body) <= maxUserMessageBytes {
 		return s
 	}
-	head := target / 4
+	low, high := 0, len(s)
+	best := marker
+	for low <= high {
+		mid := low + (high-low)/2
+		candidate := keepMiddle(s, mid, marker)
+		body, err := wrap(candidate)
+		if err == nil && len(body) <= maxUserMessageBytes {
+			best = candidate
+			low = mid + 1
+		} else {
+			high = mid - 1
+		}
+	}
+	return best
+}
+
+func keepMiddle(s string, keep int, marker string) string {
+	if keep <= 0 {
+		return marker
+	}
+	if keep >= len(s) {
+		return s
+	}
+	head := keep / 4
 	if head > len(s) {
 		head = len(s)
 	}
 	for head > 0 && !utf8.RuneStart(s[head]) {
 		head--
 	}
-	tailStart := len(s) - (target - head)
+	tailStart := len(s) - (keep - head)
 	if tailStart < head {
 		tailStart = head
 	}
