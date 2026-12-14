@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -155,9 +156,10 @@ type chatSession struct {
 	transport     oauthTransport
 	dial          sessionDialFunc
 
-	writeMu sync.Mutex
-	done    chan struct{}
-	once    sync.Once
+	heartbeatInterval time.Duration
+	writeMu           sync.Mutex
+	done              chan struct{}
+	once              sync.Once
 }
 
 type sessionDialFunc func(context.Context, pluginapi.ExecutorRequest, *credential, string, string, string, *bool, hostCallback, oauthTransport) (*websocket.Conn, *pluginabi.Error)
@@ -167,18 +169,19 @@ func newChatSession(g *generation, key, outpostID, outpostName, workingSessionID
 		workingSessionID = uid()
 	}
 	return &chatSession{
-		g:                g,
-		key:              key,
-		outpostID:        outpostID,
-		outpostName:      outpostName,
-		workingSessionID: workingSessionID,
-		waiters:          make(map[string]*sessionWaiter),
-		lastEnd:          make(map[string]time.Time),
-		lastEventID:      make(map[string]string),
-		lastFrameID:      make(map[string]string),
-		lastFrameHash:    make(map[string][32]byte),
-		subscribed:       make(map[string]bool),
-		done:             make(chan struct{}),
+		g:                 g,
+		key:               key,
+		outpostID:         outpostID,
+		outpostName:       outpostName,
+		workingSessionID:  workingSessionID,
+		waiters:           make(map[string]*sessionWaiter),
+		lastEnd:           make(map[string]time.Time),
+		lastEventID:       make(map[string]string),
+		lastFrameID:       make(map[string]string),
+		lastFrameHash:     make(map[string][32]byte),
+		subscribed:        make(map[string]bool),
+		heartbeatInterval: sessionPingInterval,
+		done:              make(chan struct{}),
 	}
 }
 
@@ -282,7 +285,6 @@ func (s *chatSession) ensureConnected(ctx context.Context, req pluginapi.Executo
 	s.mu.Unlock()
 
 	go s.readLoop(conn)
-	go s.pingLoop(conn)
 
 	if err := s.sendHandshake(conn, saved.Actor); err != nil {
 		s.fail(errors.New("QuickWork session handshake failed"))
@@ -375,11 +377,17 @@ func (s *chatSession) subscribe(threadID string) error {
 	return nil
 }
 
-func (s *chatSession) pingLoop(conn *websocket.Conn) {
-	ticker := time.NewTicker(sessionPingInterval)
+func (s *chatSession) pingLoop(ctx context.Context, conn *websocket.Conn) {
+	interval := s.heartbeatInterval
+	if interval <= 0 {
+		interval = sessionPingInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-s.done:
 			return
 		case <-s.g.ctx.Done():
@@ -387,26 +395,41 @@ func (s *chatSession) pingLoop(conn *websocket.Conn) {
 			return
 		case <-ticker.C:
 			s.mu.Lock()
-			current := s.conn == conn
+			current := s.conn == conn && !s.closed
+			ready := s.ready
 			s.mu.Unlock()
-			if !current {
+			if !current || ctx.Err() != nil {
 				return
 			}
 			s.writeMu.Lock()
 			err := conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second))
 			s.writeMu.Unlock()
 			if err != nil {
+				slog.Debug("QuickWork heartbeat write failed", "frame", "websocket_ping")
 				_ = conn.Close()
 				return
+			}
+			// QuickWork counts application frames separately from WebSocket control
+			// frames. Send one app ping per ready connection, not per active turn.
+			if ready && ctx.Err() == nil {
+				if err := sendEvent(&s.writeMu, conn, "ping", map[string]any{"timestamp": time.Now().UnixMilli()}); err != nil {
+					slog.Debug("QuickWork heartbeat write failed", "frame", "quickwork_ping")
+					_ = conn.Close() // The read loop owns reconnect and stream resume.
+					return
+				}
 			}
 		}
 	}
 }
 
 func (s *chatSession) readLoop(conn *websocket.Conn) {
+	heartbeatCtx, stopHeartbeat := context.WithCancel(context.Background())
+	defer stopHeartbeat()
+	go s.pingLoop(heartbeatCtx, conn)
 	for {
 		_, frame, err := conn.ReadMessage()
 		if err != nil {
+			stopHeartbeat() // Retire this socket's heartbeat before redialing.
 			if s.tryReconnect(conn) {
 				return
 			}
@@ -487,7 +510,6 @@ func (s *chatSession) tryReconnect(old *websocket.Conn) bool {
 		s.subscribed = make(map[string]bool)
 		s.mu.Unlock()
 		go s.readLoop(next)
-		go s.pingLoop(next)
 		if err := s.sendHandshake(next, actor); err != nil {
 			_ = next.Close()
 			continue
@@ -537,6 +559,17 @@ func (s *chatSession) dispatch(data []byte, conn *websocket.Conn) {
 	}
 	if json.Unmarshal(data, &envelope) != nil {
 		return
+	}
+	if envelope.Type == "pong" {
+		return
+	}
+	if envelope.Type == "status" {
+		var payload struct {
+			Status string `json:"status"`
+		}
+		if json.Unmarshal(envelope.Payload, &payload) == nil && payload.Status == "pong" {
+			return // A connection acknowledgment is not thread progress or a resume cursor.
+		}
 	}
 	threadID := strings.TrimSpace(envelope.ThreadID)
 	sessionID := strings.TrimSpace(envelope.SessionID)
