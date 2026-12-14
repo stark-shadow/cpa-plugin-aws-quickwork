@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.7-test.app-heartbeat.1
+
+- Keeps long-running QuickWork turns alive by sending an application-level ping every 25 seconds in addition to WebSocket control pings. This prevents the gateway from closing an otherwise healthy stream after 95 seconds without application frames.
+- Treats `status/pong` and `pong` as connection keepalive only, so they do not advance conversation cursors, enter turn queues, or count as model activity.
+- Covers heartbeat multiplexing, reconnect/resume, write-failure handling, and first-activity timeout behavior with regression tests.
+
 ## 0.3.6
 
 - Share one WebSocket per account across concurrent threads and improve session recovery.
