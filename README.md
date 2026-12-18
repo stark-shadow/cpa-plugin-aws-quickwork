@@ -70,7 +70,7 @@ plugins:
           name: Codex Outpost 2
 ```
 
-Outpost is optional. A missing mapping does not reject a credential. Caller-tool requests use the caller interface, not a separate device agent. For native device requests the configured profile must be signed in and the target folder shared in Amazon Quick. An explicit `outpost_auto: false` overrides saved profiles. An empty `request_timeout` uses 30 minutes for smart/auto or 10 minutes for fast/balanced; set 1s–30m to override. A dropped connection can resume the same turn; only an explicitly expired session can be restarted before user-visible output.
+Outpost is optional. A missing mapping does not reject a credential. Caller-declared tools and mapped browser tools keep using the caller interface; when a matching Outpost is configured, remaining native device tools run through it, otherwise caller bridging handles them. For native device requests the configured profile must be signed in and the target folder shared in Amazon Quick. An explicit `outpost_auto: false` overrides saved profiles. An empty `request_timeout` uses 30 minutes for smart/auto or 10 minutes for fast/balanced; set 1s–30m to override. A dropped connection can resume the same turn; only an explicitly expired session can be restarted before user-visible output.
 
 ## Build and validation
 

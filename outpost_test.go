@@ -32,6 +32,25 @@ func TestOutpostManagerHasStableWorkingSessionID(t *testing.T) {
 	}
 }
 
+func TestShouldUseOutpostWithCallerBridge(t *testing.T) {
+	manager := &outpostManager{id: "outpost-id"}
+	if !shouldUseOutpost(manager, chatInput{bridgeActive: true, choiceMode: "auto"}) {
+		t.Fatal("caller tool bridge disabled the configured Outpost")
+	}
+	if !shouldSelectOutpost(chatInput{bridgeActive: true, choiceMode: "required"}) {
+		t.Fatal("required tool choice disabled Outpost selection")
+	}
+	if shouldUseOutpost(manager, chatInput{bridgeActive: true, choiceMode: "none"}) {
+		t.Fatal("tool_choice=none enabled Outpost")
+	}
+	if shouldUseOutpost(manager, chatInput{bridgeActive: true, choiceMode: "function"}) {
+		t.Fatal("forced caller function enabled Outpost")
+	}
+	if shouldUseOutpost(nil, chatInput{bridgeActive: false, choiceMode: "auto"}) {
+		t.Fatal("missing Outpost was treated as available")
+	}
+}
+
 func TestCredentialAWSAccountID(t *testing.T) {
 	fromARN := credential{Actor: "arn:aws:quicksight:us-east-1:064718746122:user/default/example@example.com"}
 	if got := credentialAWSAccountID(fromARN); got != "064718746122" {

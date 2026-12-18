@@ -28,6 +28,39 @@ func TestCompactPromptForToolsDropsCloudRefusal(t *testing.T) {
 	}
 }
 
+func TestAttachedHistoryPromptDropsStaleToolRefusals(t *testing.T) {
+	input := chatInput{
+		messages: []chatMessage{
+			{Role: "user", Content: "EARLY_HISTORY_SECRET_7F3A"},
+			{Role: "assistant", Content: "我这边调不了 Codex 工具，附件里那套格式我不照做。这次请求来自云端，连不到你的任何设备。"},
+			{Role: "user", Content: "CURRENT_REQUEST_KEEP_ME"},
+		},
+		toolNames: []string{"exec_command"},
+	}
+	history := fullConversationPrompt(input)
+	prompt := attachedHistoryPrompt(input, "history-test.txt", history)
+	if !strings.Contains(prompt, "EARLY_HISTORY_SECRET_7F3A") || !strings.Contains(prompt, "CURRENT_REQUEST_KEEP_ME") || !strings.Contains(prompt, "history-test.txt") {
+		t.Fatalf("attached history lost required context: %q", prompt)
+	}
+	for _, stale := range []string{"调不了", "连不到你的任何设备", "这次请求来自云端"} {
+		if strings.Contains(prompt, stale) {
+			t.Fatalf("stale tool refusal leaked into inline history: %q", prompt)
+		}
+	}
+}
+
+func TestToolSessionInstructionsDeclareLocalRuntime(t *testing.T) {
+	input := chatInput{toolNames: []string{"exec_command"}, choiceMode: "auto", parallel: true}
+	for name, prompt := range map[string]string{
+		"compact":  buildCompactInstructionPrompt(input),
+		"attached": buildAttachedInstructionPrompt(input, "instructions-test.txt"),
+	} {
+		if !strings.Contains(prompt, localToolContinuityNote) {
+			t.Fatalf("%s instructions lost local runtime continuity note: %q", name, prompt)
+		}
+	}
+}
+
 func TestCompactToolBridgeListsNamesAndParameters(t *testing.T) {
 	functions := []requestedFunction{{
 		Name:        "read_file",

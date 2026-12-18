@@ -18,7 +18,7 @@ import (
 const (
 	id             = "aws-quickwork"
 	name           = "Amazon QuickWork"
-	version        = "0.3.6"
+	version        = "0.3.8-test.outpost-bridge.1"
 	maxRPC         = 16 << 20
 	personal       = id + "-personal"
 	enterprise     = id + "-enterprise"
