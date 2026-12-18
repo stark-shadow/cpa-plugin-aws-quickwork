@@ -46,6 +46,6 @@ plugins:
           name: Codex Outpost 2
 ```
 
-Outpost 是可选功能。没有匹配 Profile 不再导致凭据被拒。调用方提供工具时使用调用方的接口；使用原生设备工具时，匹配的 Profile 需要已登录，并在 Amazon Quick 中共享相关文件夹。明确设置 `outpost_auto: false` 可以保留映射但不启动服务。`request_timeout` 留空时 smart/auto 默认 30 分钟，fast/balanced 默认 10 分钟；可显式指定 1 秒至 30 分钟。断线优先续接原回合，只有明确收到会话过期且尚未输出时才重新建会话。
+Outpost 是可选功能。没有匹配 Profile 不再导致凭据被拒。调用方声明的工具及可映射的浏览器工具仍由调用方执行；配置了匹配 Outpost 时，其余原生设备工具交给 Outpost，否则由调用方工具桥处理。使用原生设备工具时，匹配的 Profile 需要已登录，并在 Amazon Quick 中共享相关文件夹。明确设置 `outpost_auto: false` 可以保留映射但不启动服务。`request_timeout` 留空时 smart/auto 默认 30 分钟，fast/balanced 默认 10 分钟；可显式指定 1 秒至 30 分钟。断线优先续接原回合，只有明确收到会话过期且尚未输出时才重新建会话。
 
 运行 `go test -race ./...`（无 CGO 环境可用 `CGO_ENABLED=0 go test ./...`）、`./build.sh` 构建。GitHub Actions 的 **Build plugin** 工作流原生构建并测试以上四个平台；成功运行后可下载 `aws-quickwork-release-assets`，内含四个发布 ZIP 和合并后的 `checksums.txt`，不会自动发布。

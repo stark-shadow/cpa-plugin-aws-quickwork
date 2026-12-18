@@ -480,7 +480,12 @@ func TestPerformChatExecutesNativePythonToolOnSameWebSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager := &outpostManager{id: "outpost-id", port: outpostPort, token: "test-token"}
-	result, failure := performChat(t.Context(), conn, chatInput{createSession: true}, credential{Actor: "fixture"}, chatOptions{outpost: manager}, func(string) bool { return true })
+	result, failure := performChat(t.Context(), conn, chatInput{
+		createSession: true,
+		bridgeActive:  true,
+		choiceMode:    "auto",
+		tools:         map[string]bool{"exec_command": true},
+	}, credential{Actor: "fixture"}, chatOptions{outpost: manager}, func(string) bool { return true })
 	if failure != nil || result.Text != "done" || len(result.Tools) != 0 {
 		t.Fatalf("native same-socket execution failed: result=%+v failure=%v", result, failure)
 	}

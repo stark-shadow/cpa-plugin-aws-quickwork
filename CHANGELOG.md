@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.8-test.outpost-bridge.1
+
+- Restores native Outpost coexistence with Codex/caller tool bridging: configured Outposts are selected even when caller tools or injected `request_user_input` make the bridge active.
+- Caller-declared tools and mapped browser tools keep their caller-side handling; non-caller native device tools use the matching Outpost when configured, or fall back to caller bridging when no Outpost is configured.
+- Preserves `tool_choice=none` and forced-function behavior, and adds regression coverage for Outpost selection and same-socket execution with an active caller bridge.
+
+## 0.3.7-test.tool-continuity.1
+
+- Prevents stale assistant messages that claim the cloud model has no local device or caller tools from being reused in long-history inline excerpts. The complete history attachment remains unchanged.
+- Explicitly tells tool-enabled sessions that the Codex runtime is local and that listed caller tools execute on the user's machine, reducing cloud-only refusals after compaction or session reuse.
+- Adds regression coverage for preserving early history and the current request while dropping stale no-tool refusals.
+
 ## 0.3.6
 
 - Share one WebSocket per account across concurrent threads and improve session recovery.
